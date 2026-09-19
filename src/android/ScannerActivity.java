@@ -14,6 +14,7 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
 import androidx.camera.core.CameraSelector;
@@ -68,6 +69,15 @@ public class ScannerActivity extends ComponentActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // Predictive back (default with targetSdk 36): Activity.onBackPressed() is no longer
+        // invoked, so register on the dispatcher to keep RESULT_CANCELED semantics.
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                cancelAndFinish();
+            }
+        });
 
         String formatsCsv       = getIntent().getStringExtra(EXTRA_FORMATS);
         torchOn                 = getIntent().getBooleanExtra(EXTRA_TORCH, false);
@@ -304,11 +314,6 @@ public class ScannerActivity extends ComponentActivity {
     private void cancelAndFinish() {
         setResult(RESULT_CANCELED);
         finish();
-    }
-
-    @Override
-    public void onBackPressed() {
-        cancelAndFinish();
     }
 
     @Override
