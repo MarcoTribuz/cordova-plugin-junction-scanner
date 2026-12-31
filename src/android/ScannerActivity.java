@@ -2,15 +2,28 @@ package com.marcotribuzio.junction.scanner;
 
 import android.annotation.SuppressLint;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.content.res.ColorStateList;
+import android.os.Build;
 import android.os.Bundle;
+import android.text.TextDirectionHeuristics;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.activity.ComponentActivity;
@@ -25,6 +38,12 @@ import androidx.camera.core.Preview;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.res.ResourcesCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.mlkit.vision.barcode.BarcodeScanner;
@@ -38,11 +57,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Full-screen branded scanner: CameraX live preview + ML Kit barcode analyzer +
- * {@link ScannerOverlayView} (navy dim, neon reticle, animated scan-line).
+ * Full-screen scanner: CameraX live preview + ML Kit barcode analyzer, with
+ * {@link ScannerFinderView}, a title on top and torch / NFC buttons at the bottom.
  *
  * Returns the first detected barcode via setResult(RESULT_OK, { text, format }).
- * Close button / back press → RESULT_CANCELED.
+ * Close button / back press → RESULT_CANCELED. NFC button → RESULT_OK with { action: "nfc" } and no text.
  */
 public class ScannerActivity extends ComponentActivity {
 
@@ -51,20 +70,32 @@ public class ScannerActivity extends ComponentActivity {
     public static final String EXTRA_FRONT     = "front";
     public static final String EXTRA_PROMPT    = "prompt";
     public static final String EXTRA_SCAN_LINE = "showScanLine";
+    public static final String EXTRA_NFC_LABEL   = "nfcLabel";
+    public static final String EXTRA_CLOSE_LABEL = "closeLabel";
+    public static final String EXTRA_TORCH_LABEL = "torchLabel";
     public static final String RESULT_TEXT     = "text";
     public static final String RESULT_FORMAT   = "format";
+    public static final String RESULT_ACTION   = "action";
 
-    private static final int NAVY    = Color.parseColor("#0A0F1E");
-    private static final int ACCENT  = Color.parseColor("#22D3A6");
-    private static final int GLASS   = Color.parseColor("#1AFFFFFF"); // white ~10%
-    private static final int GLASS_B = Color.parseColor("#2EFFFFFF"); // white ~18%
+    private static final int NAVY = Color.parseColor("#0B1422");
+    /** The frozen picture stays this long, so that the reading is seen. */
+    private static final long HOLD_AFTER_READING_MS = 420;
 
     private ExecutorService analysisExecutor;
     private BarcodeScanner barcodeScanner;
+    private ProcessCameraProvider cameraProvider;
     private androidx.camera.core.Camera camera;
-    private boolean delivered = false;
+    private volatile boolean delivered = false;
+    private boolean front     = false;
     private boolean torchOn   = false;
-    private TextView torchBtn;
+    private Typeface typeface;
+    private PreviewView previewView;
+    private ImageView still;
+    private ScannerFinderView finder;
+    private TextView title;
+    private Button closeBtn;
+    private Button torchBtn;
+    private LinearLayout controls;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -81,109 +112,200 @@ public class ScannerActivity extends ComponentActivity {
 
         String formatsCsv       = getIntent().getStringExtra(EXTRA_FORMATS);
         torchOn                 = getIntent().getBooleanExtra(EXTRA_TORCH, false);
-        final boolean front     = getIntent().getBooleanExtra(EXTRA_FRONT, false);
-        final boolean scanLine  = getIntent().getBooleanExtra(EXTRA_SCAN_LINE, false);
-        String prompt           = getIntent().getStringExtra(EXTRA_PROMPT);
-        if (prompt == null || prompt.isEmpty()) prompt = "Inquadra il codice QR";
+        front                   = getIntent().getBooleanExtra(EXTRA_FRONT, false);
+        final boolean scanLine  = getIntent().getBooleanExtra(EXTRA_SCAN_LINE, true);
+        String prompt           = text(EXTRA_PROMPT);
+        String nfcLabel         = text(EXTRA_NFC_LABEL);
 
         analysisExecutor = Executors.newSingleThreadExecutor();
         barcodeScanner   = BarcodeScanning.getClient(buildOptions(formatsCsv));
 
-        // ── View tree ────────────────────────────────────────────────────────
-        FrameLayout root = new FrameLayout(this);
+        showSystemBars();
+        typeface = loadTypeface();
+
+        final FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(NAVY);
+        root.setClipChildren(false); // the shadow of the corners falls outside their view
+        // The app has its own language: the side comes from the text, not from the phone.
+        boolean rtl = TextDirectionHeuristics.FIRSTSTRONG_LTR.isRtl(prompt, 0, prompt.length());
+        root.setLayoutDirection(rtl ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR);
 
-        final PreviewView previewView = new PreviewView(this);
-        previewView.setLayoutParams(new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        root.addView(previewView);
+        previewView = new PreviewView(this);
+        // Drawn inside this window: the default mode has its own surface, which was at times copied
+        // half empty when the picture stops, and showed through while the screen fades out.
+        previewView.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
+        root.addView(previewView, fill());
 
-        ScannerOverlayView overlay = new ScannerOverlayView(this);
-        overlay.setLayoutParams(new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        overlay.setShowScanLine(scanLine);
-        root.addView(overlay);
+        still = new ImageView(this);
+        still.setScaleType(ImageView.ScaleType.FIT_XY);
+        root.addView(still, fill());
 
-        // Wordmark — top center
-        TextView wordmark = new TextView(this);
-        wordmark.setText("JUNCTION®");
-        wordmark.setTextColor(Color.parseColor("#8CFFFFFF")); // white ~55%
-        wordmark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        wordmark.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        wordmark.setLetterSpacing(0.18f);
-        wordmark.setGravity(Gravity.CENTER);
-        FrameLayout.LayoutParams wp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        wp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        wp.topMargin = dp(52);
-        wordmark.setLayoutParams(wp);
-        root.addView(wordmark);
+        // Darker top and bottom edges keep the title and the buttons readable over a bright picture.
+        View topShade = shade(GradientDrawable.Orientation.TOP_BOTTOM);
+        root.addView(topShade, edge(210, Gravity.TOP));
+        root.addView(shade(GradientDrawable.Orientation.BOTTOM_TOP), edge(190, Gravity.BOTTOM));
 
-        // Close button — glass pill
-        TextView close = makeGlassBtn("✕");
-        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(dp(48), dp(48));
-        cp.gravity = Gravity.TOP | Gravity.START;
-        cp.topMargin = dp(36);
-        cp.leftMargin = dp(16);
-        close.setLayoutParams(cp);
-        close.setOnClickListener(v -> cancelAndFinish());
-        root.addView(close);
+        finder = new ScannerFinderView(this);
+        finder.setHasLine(scanLine);
+        int side = dp(ScannerFinderView.SIDE_DP);
+        root.addView(finder, new FrameLayout.LayoutParams(side, side, Gravity.TOP | Gravity.LEFT));
 
-        // Torch button — glass pill
-        torchBtn = makeGlassBtn("⚡");
-        torchBtn.setTextColor(torchOn ? ACCENT : Color.WHITE);
-        torchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(dp(48), dp(48));
-        tp.gravity = Gravity.TOP | Gravity.END;
-        tp.topMargin = dp(36);
-        tp.rightMargin = dp(16);
-        torchBtn.setLayoutParams(tp);
+        title = new TextView(this);
+        title.setText(prompt);
+        title.setTextColor(Color.WHITE);
+        title.setShadowLayer(dp(5), 0, 0, ScannerFinderView.SHADOW);
+        title.setTypeface(typeface);
+        title.setIncludeFontPadding(false);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_PX, scaledText(30, 42));
+        title.setMaxLines(3);
+        title.setMaxWidth(dp(560));
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        ViewCompat.setAccessibilityHeading(title, true);
+        FrameLayout.LayoutParams titleAt = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+        titleAt.setMarginStart(dp(20));
+        titleAt.setMarginEnd(dp(78)); // close button and a gap
+        root.addView(title, titleAt);
+
+        closeBtn = button(ScannerIcon.Kind.CLOSE, text(EXTRA_CLOSE_LABEL), false);
+        closeBtn.setOnClickListener(v -> cancelAndFinish());
+        FrameLayout.LayoutParams closeAt = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END);
+        closeAt.setMarginEnd(dp(14));
+        root.addView(closeBtn, closeAt);
+
+        controls = new LinearLayout(this);
+        controls.setGravity(Gravity.CENTER);
+        torchBtn = button(ScannerIcon.Kind.TORCH, text(EXTRA_TORCH_LABEL), false);
         torchBtn.setOnClickListener(v -> toggleTorch());
-        root.addView(torchBtn);
+        torchBtn.setVisibility(View.GONE); // until the camera says it has one
+        controls.addView(torchBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        if (!nfcLabel.isEmpty()) {
+            Button nfcBtn = button(ScannerIcon.Kind.NFC, nfcLabel, true);
+            nfcBtn.setOnClickListener(v -> finishForNfc());
+            LinearLayout.LayoutParams nfcAt = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+            nfcAt.setMargins(dp(6), 0, dp(6), 0);
+            controls.addView(nfcBtn, nfcAt);
+        }
+        root.addView(controls, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
-        // Hint pill — bottom
-        FrameLayout hintPill = new FrameLayout(this);
-        GradientDrawable hintBg = new GradientDrawable();
-        hintBg.setColor(Color.parseColor("#33FFFFFF")); // white ~20%
-        hintBg.setCornerRadius(dp(20));
-        hintBg.setStroke(1, GLASS_B);
-        hintPill.setBackground(hintBg);
-        hintPill.setPadding(dp(20), dp(10), dp(20), dp(10));
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, all) -> {
+            Insets safe = all.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            margin(title, safe.top + dp(14), 0);
+            margin(closeBtn, safe.top + dp(6), 0);
+            margin(controls, 0, safe.bottom + dp(22));
+            return all;
+        });
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (delivered) return;
+            finder.setX((r - l - side) / 2f);
+            finder.setY((b - t) * 0.46f - side / 2f);
+        });
 
-        TextView hintLabel = new TextView(this);
-        hintLabel.setText(prompt);
-        hintLabel.setTextColor(Color.parseColor("#BFFFFFFF")); // white ~75%
-        hintLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        hintLabel.setGravity(Gravity.CENTER);
-        hintLabel.setLayoutParams(new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        hintPill.addView(hintLabel);
-
-        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        hp.bottomMargin = dp(80);
-        hintPill.setLayoutParams(hp);
-        root.addView(hintPill);
+        // The shade reaches below the title, however long it is.
+        title.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int height = Math.max(dp(210), b + dp(90));
+            if (topShade.getLayoutParams().height == height) return;
+            topShade.getLayoutParams().height = height;
+            topShade.post(topShade::requestLayout);
+        });
 
         setContentView(root);
         startCamera(previewView, front);
     }
 
-    /** Creates a square glass-pill button (rounded, semi-transparent background). */
-    private TextView makeGlassBtn(String label) {
-        TextView btn = new TextView(this);
-        btn.setText(label);
-        btn.setTextColor(Color.WHITE);
-        btn.setGravity(Gravity.CENTER);
+    /** The activity theme is full screen: bring the clock back, white, over the picture. */
+    private void showSystemBars() {
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS); // the old theme leaves black bars
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            getWindow().getAttributes().layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        bars.setAppearanceLightStatusBars(false);
+        bars.setAppearanceLightNavigationBars(false);
+    }
 
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(GLASS);
-        bg.setCornerRadius(dp(24));
-        bg.setStroke(1, GLASS_B);
-        btn.setBackground(bg);
+    /** Hanken Grotesk ExtraBold, shipped with the plugin. Letters it lacks come from the system font. */
+    private Typeface loadTypeface() {
+        int id = getResources().getIdentifier("hanken_grotesk_extrabold", "font", getPackageName());
+        Typeface found = null;
+        try {
+            if (id != 0) found = ResourcesCompat.getFont(this, id);
+        } catch (RuntimeException ignored) { /* system font below */ }
+        return found != null ? found : Typeface.create("sans-serif-black", Typeface.NORMAL);
+    }
+
+    private String text(String extra) {
+        String value = getIntent().getStringExtra(extra);
+        return value == null ? "" : value;
+    }
+
+    /** Follows the text size of the phone, up to a limit. */
+    private float scaledText(int sp, int maxDp) {
+        return Math.min(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, getResources().getDisplayMetrics()), dp(maxDp));
+    }
+
+    private FrameLayout.LayoutParams fill() {
+        return new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+    }
+
+    private FrameLayout.LayoutParams edge(int height, int gravity) {
+        return new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(height), gravity);
+    }
+
+    private View shade(GradientDrawable.Orientation from) {
+        View v = new View(this);
+        v.setBackground(new GradientDrawable(from, new int[] { Color.parseColor("#B80B1422"), Color.parseColor("#000B1422") }));
+        return v;
+    }
+
+    private void margin(View v, int top, int bottom) {
+        ViewGroup.MarginLayoutParams at = (ViewGroup.MarginLayoutParams) v.getLayoutParams();
+        at.topMargin = top;
+        at.bottomMargin = bottom;
+        v.setLayoutParams(at);
+    }
+
+    /** Solid dark pill, 48 dp high. */
+    private Button button(ScannerIcon.Kind kind, String label, boolean showsLabel) {
+        Button btn = new Button(this, null, 0);
+        btn.setGravity(Gravity.CENTER);
+        btn.setMinWidth(0);
+        btn.setMinimumWidth(0);
+        btn.setFocusable(true);
+        btn.setClickable(true);
+        btn.setContentDescription(label);
+        ScannerIcon icon = new ScannerIcon(kind, getResources().getDisplayMetrics().density);
+        btn.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, null, null, null);
+        if (showsLabel) {
+            btn.setText(label);
+            btn.setAllCaps(false);
+            btn.setSingleLine(true);
+            btn.setTypeface(typeface);
+            btn.setTextSize(TypedValue.COMPLEX_UNIT_PX, scaledText(16, 24));
+            btn.setCompoundDrawablePadding(dp(8));
+            btn.setPaddingRelative(dp(18), 0, dp(18), 0);
+        } else {
+            btn.setPaddingRelative(dp(12), 0, dp(12), 0);
+        }
+        paint(btn, false);
         return btn;
+    }
+
+    /** Lit (torch on): white with a dark icon. */
+    private void paint(Button btn, boolean lit) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(lit ? Color.WHITE : NAVY);
+        bg.setCornerRadius(dp(24));
+        btn.setBackground(new RippleDrawable(ColorStateList.valueOf(Color.parseColor("#40808A9A")), bg, null));
+        btn.setTextColor(lit ? NAVY : Color.WHITE);
+        ((ScannerIcon) btn.getCompoundDrawablesRelative()[0]).setColor(lit ? NAVY : Color.WHITE);
+        btn.setSelected(lit);
     }
 
     private BarcodeScannerOptions buildOptions(String csv) {
@@ -223,6 +345,7 @@ public class ScannerActivity extends ComponentActivity {
         future.addListener(() -> {
             try {
                 ProcessCameraProvider provider = future.get();
+                cameraProvider = provider;
 
                 Preview preview = new Preview.Builder().build();
                 preview.setSurfaceProvider(previewView.getSurfaceProvider());
@@ -239,9 +362,11 @@ public class ScannerActivity extends ComponentActivity {
                 provider.unbindAll();
                 camera = provider.bindToLifecycle(this, selector, preview, analysis);
 
-                if (torchOn && camera.getCameraInfo().hasFlashUnit()) {
-                    camera.getCameraControl().enableTorch(true);
-                }
+                boolean hasTorch = camera.getCameraInfo().hasFlashUnit();
+                torchBtn.setVisibility(hasTorch ? View.VISIBLE : View.GONE);
+                torchOn = torchOn && hasTorch;
+                if (torchOn) camera.getCameraControl().enableTorch(true);
+                paint(torchBtn, torchOn);
             } catch (Exception e) {
                 cancelAndFinish();
             }
@@ -257,17 +382,21 @@ public class ScannerActivity extends ComponentActivity {
         }
         InputImage image = InputImage.fromMediaImage(
                 imageProxy.getImage(), imageProxy.getImageInfo().getRotationDegrees());
+        // Size of the picture once upright: ML Kit gives the code's box in it.
+        boolean turned = imageProxy.getImageInfo().getRotationDegrees() % 180 != 0;
+        int width = turned ? imageProxy.getHeight() : imageProxy.getWidth();
+        int height = turned ? imageProxy.getWidth() : imageProxy.getHeight();
         barcodeScanner.process(image)
-                .addOnSuccessListener(this::onBarcodes)
+                .addOnSuccessListener(found -> onBarcodes(found, width, height))
                 .addOnCompleteListener(t -> imageProxy.close());
     }
 
-    private void onBarcodes(List<Barcode> barcodes) {
+    private void onBarcodes(List<Barcode> barcodes, int width, int height) {
         if (delivered || barcodes == null || barcodes.isEmpty()) return;
         for (Barcode b : barcodes) {
             String value = b.getRawValue();
             if (value != null && !value.isEmpty()) {
-                deliver(value, formatName(b.getFormat()));
+                deliver(value, formatName(b.getFormat()), onScreen(b.getBoundingBox(), width, height));
                 return;
             }
         }
@@ -292,7 +421,18 @@ public class ScannerActivity extends ComponentActivity {
         }
     }
 
-    private void deliver(final String text, final String format) {
+    /** The preview fills the screen and is centred: same scale and shift for the code's box. */
+    private RectF onScreen(Rect box, int width, int height) {
+        if (box == null) return null;
+        float viewWidth = previewView.getWidth(), viewHeight = previewView.getHeight();
+        float scale = Math.max(viewWidth / width, viewHeight / height);
+        float x = (viewWidth - width * scale) / 2, y = (viewHeight - height * scale) / 2;
+        RectF out = new RectF(box.left * scale + x, box.top * scale + y, box.right * scale + x, box.bottom * scale + y);
+        if (front) out.set(viewWidth - out.right, out.top, viewWidth - out.left, out.bottom);
+        return out;
+    }
+
+    private void deliver(final String text, final String format, final RectF code) {
         if (delivered) return;
         delivered = true;
         runOnUiThread(() -> {
@@ -300,20 +440,52 @@ public class ScannerActivity extends ComponentActivity {
             data.putExtra(RESULT_TEXT, text);
             data.putExtra(RESULT_FORMAT, format);
             setResult(RESULT_OK, data);
-            finish();
+            showReading(code);
+            still.postDelayed(this::finishWithFade, HOLD_AFTER_READING_MS);
         });
     }
 
+    /** Read: one tap of the phone, the picture stops, the corners close on the code, everything else leaves. */
+    private void showReading(RectF code) {
+        Bitmap picture = previewView.getBitmap();
+        if (picture != null) still.setImageBitmap(picture);
+        if (cameraProvider != null) cameraProvider.unbindAll();
+        finder.performHapticFeedback(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? HapticFeedbackConstants.CONFIRM : HapticFeedbackConstants.VIRTUAL_KEY);
+        RectF target = code;
+        if (target == null) {
+            target = new RectF(finder.getX(), finder.getY(), finder.getX() + finder.getWidth(), finder.getY() + finder.getHeight());
+            target.inset(dp(52), dp(52));
+        }
+        finder.closeOn(target);
+        for (View v : new View[] { title, closeBtn, controls }) v.animate().alpha(0).setDuration(150).start();
+    }
+
     private void toggleTorch() {
-        if (camera == null || !camera.getCameraInfo().hasFlashUnit()) return;
+        if (delivered || camera == null || !camera.getCameraInfo().hasFlashUnit()) return;
         torchOn = !torchOn;
         camera.getCameraControl().enableTorch(torchOn);
-        torchBtn.setTextColor(torchOn ? ACCENT : Color.WHITE);
+        paint(torchBtn, torchOn);
+    }
+
+    /** The caller starts the NFC reading once this screen is gone. */
+    private void finishForNfc() {
+        if (delivered) return;
+        delivered = true;
+        setResult(RESULT_OK, new Intent().putExtra(RESULT_ACTION, "nfc"));
+        finishWithFade();
     }
 
     private void cancelAndFinish() {
+        if (delivered) return; // the reading is already on its way back
+        delivered = true;
         setResult(RESULT_CANCELED);
+        finishWithFade();
+    }
+
+    private void finishWithFade() {
         finish();
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
     }
 
     @Override

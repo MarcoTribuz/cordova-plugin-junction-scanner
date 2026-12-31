@@ -9,10 +9,14 @@ var cordovaExec = require('cordova/exec');
  *   ITF, UPC_A, UPC_E, PDF_417, AZTEC, CODABAR.
  * @param {boolean}  [options.torchOn=false]      start with torch on.
  * @param {boolean}  [options.preferFrontCamera=false]
- * @param {string}   [options.prompt='']          hint text under the reticle.
- * @param {boolean}  [options.showScanLine=false]  show animated scan-line inside reticle.
- * @param {Function} success Callback receiving { text, format, cancelled }.
- *                           On user cancel: { text:'', format:'', cancelled:true }.
+ * @param {string}   [options.prompt='']          title at the top of the screen.
+ * @param {boolean}  [options.showScanLine=true]  moving line inside the corners.
+ * @param {string}   [options.nfcLabel='']        text of the NFC button. Empty: no button.
+ * @param {string}   [options.closeLabel='']      name of the close button for screen readers.
+ * @param {string}   [options.torchLabel='']      name of the torch button for screen readers.
+ * @param {Function} success Callback receiving { text, format, cancelled, action }.
+ *                           On user cancel: { text:'', format:'', cancelled:true, action:'' }.
+ *                           NFC button: same, with action:'nfc'. Reading the tag is up to the caller.
  * @param {Function} error   Callback receiving an error string (no camera / permission denied).
  */
 exports.scan = function (options, success, error) {
@@ -22,7 +26,10 @@ exports.scan = function (options, success, error) {
     !!o.torchOn,
     !!o.preferFrontCamera,
     o.prompt || '',
-    !!o.showScanLine
+    o.showScanLine !== false,
+    o.nfcLabel || '',
+    o.closeLabel || '',
+    o.torchLabel || ''
   ]);
 };
 
