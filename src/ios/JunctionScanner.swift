@@ -103,6 +103,8 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
     private var previewLayer: AVCaptureVideoPreviewLayer!
     private var device: AVCaptureDevice?
     private var delivered = false
+    private var rotationCoordinator: AnyObject?  // AVCaptureDevice.RotationCoordinator, iOS 17+
+    private var rotationObservation: NSKeyValueObservation?
 
     // Brand palette
     private let navyBg   = UIColor(red: 10/255,  green: 15/255,  blue: 30/255,  alpha: 1)  // #0A0F1E
@@ -136,6 +138,7 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        rotatePreviewWithInterface()
         layoutOverlay()
     }
 
@@ -165,9 +168,35 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
         previewLayer.videoGravity = .resizeAspectFill
         previewLayer.frame = view.bounds
         view.layer.addSublayer(previewLayer)
+        followRotation(of: cam)
 
         torchOn = startTorch
         if startTorch { setTorch(true) }
+    }
+
+    // MARK: Rotation (iPad: the preview is portrait unless told otherwise)
+
+    /// iOS 17+: the system gives the angle, also after a half turn and in a resized iPad window.
+    private func followRotation(of camera: AVCaptureDevice) {
+        guard #available(iOS 17.0, *) else { return }
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: previewLayer)
+        rotationCoordinator = coordinator
+        rotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] coordinator, _ in
+            let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+            DispatchQueue.main.async {
+                guard let connection = self?.previewLayer.connection, connection.isVideoRotationAngleSupported(angle) else { return }
+                connection.videoRotationAngle = angle
+            }
+        }
+    }
+
+    /// Before iOS 17: same side as the interface.
+    private func rotatePreviewWithInterface() {
+        if #available(iOS 17.0, *) { return }
+        guard let connection = previewLayer?.connection, connection.isVideoOrientationSupported,
+              let side = view.window?.windowScene?.interfaceOrientation,
+              let orientation = AVCaptureVideoOrientation(rawValue: side.rawValue) else { return }
+        connection.videoOrientation = orientation
     }
 
     private func mapFormats(_ csv: String, available: [AVMetadataObject.ObjectType]) -> [AVMetadataObject.ObjectType] {
