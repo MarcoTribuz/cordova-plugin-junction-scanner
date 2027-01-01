@@ -1,6 +1,6 @@
 import UIKit
 import AVFoundation
-import AudioToolbox
+import CoreText
 
 // CDVPlugin / CDVInvokedUrlCommand / CDVPluginResult resolved via the app's
 // Cordova bridging header — do NOT `import Cordova` (project convention).
@@ -24,20 +24,15 @@ import AudioToolbox
     func scan(command: CDVInvokedUrlCommand) {
         self.pendingCallbackId = command.callbackId
 
-        let formatsCsv   = (command.arguments.first as? String) ?? "QR_CODE,DATA_MATRIX"
-        let torchOn      = (command.arguments.count > 1 ? command.arguments[1] as? Bool : false) ?? false
-        let frontCamera  = (command.arguments.count > 2 ? command.arguments[2] as? Bool : false) ?? false
-        let prompt       = (command.arguments.count > 3 ? command.arguments[3] as? String : "") ?? ""
-        let showScanLine = (command.arguments.count > 4 ? command.arguments[4] as? Bool : false) ?? false
+        let options = ScannerOptions(command.arguments ?? [])
 
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            self.present(formatsCsv, torchOn, frontCamera, prompt, showScanLine)
+            self.present(options)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { granted in
                 DispatchQueue.main.async {
-                    granted ? self.present(formatsCsv, torchOn, frontCamera, prompt, showScanLine)
-                            : self.sendError("camera_permission_denied")
+                    granted ? self.present(options) : self.sendError("camera_permission_denied")
                 }
             }
         default:
@@ -45,33 +40,24 @@ import AudioToolbox
         }
     }
 
-    private func present(_ formatsCsv: String, _ torchOn: Bool, _ frontCamera: Bool, _ prompt: String, _ showScanLine: Bool) {
+    private func present(_ options: ScannerOptions) {
         DispatchQueue.main.async {
             let vc = ScannerViewController()
-            vc.formatsCsv    = formatsCsv
-            vc.startTorch    = torchOn
-            vc.useFront      = frontCamera
-            vc.promptText    = prompt
-            vc.showScanLine  = showScanLine
-            vc.onResult    = { [weak self] text, format in
-                self?.sendOk(text: text, format: format, cancelled: false)
-            }
-            vc.onCancel    = { [weak self] in
-                self?.sendOk(text: "", format: "", cancelled: true)
-            }
-            vc.onError     = { [weak self] msg in
-                self?.sendError(msg)
-            }
+            vc.options  = options
+            vc.onResult = { [weak self] text, format in self?.sendOk(text: text, format: format, cancelled: false) }
+            vc.onCancel = { [weak self] action in self?.sendOk(text: "", format: "", cancelled: true, action: action) }
+            vc.onError  = { [weak self] msg in self?.sendError(msg) }
             vc.modalPresentationStyle = .fullScreen
+            vc.modalTransitionStyle = .crossDissolve
             self.viewController.present(vc, animated: true, completion: nil)
         }
     }
 
     // MARK: - Result helpers
 
-    private func sendOk(text: String, format: String, cancelled: Bool) {
+    private func sendOk(text: String, format: String, cancelled: Bool, action: String = "") {
         guard let cbId = pendingCallbackId else { return }
-        let payload: [String: Any] = ["text": text, "format": format, "cancelled": cancelled]
+        let payload: [String: Any] = ["text": text, "format": format, "cancelled": cancelled, "action": action]
         let result = CDVPluginResult(status: CDVCommandStatus_OK, messageAs: payload)
         self.commandDelegate.send(result, callbackId: cbId)
         pendingCallbackId = nil
@@ -85,18 +71,39 @@ import AudioToolbox
     }
 }
 
+// MARK: - Options (same order as www/scanner.js)
+
+struct ScannerOptions {
+    var formatsCsv   = "QR_CODE,DATA_MATRIX"
+    var startTorch   = false
+    var useFront     = false
+    var title        = ""
+    var showScanLine = true
+    var nfcLabel     = ""
+    var closeLabel   = ""
+    var torchLabel   = ""
+
+    init(_ args: [Any] = []) {
+        func value<T>(_ index: Int, _ fallback: T) -> T { args.count > index ? (args[index] as? T) ?? fallback : fallback }
+        formatsCsv   = value(0, formatsCsv)
+        startTorch   = value(1, startTorch)
+        useFront     = value(2, useFront)
+        title        = value(3, title)
+        showScanLine = value(4, showScanLine)
+        nfcLabel     = value(5, nfcLabel)
+        closeLabel   = value(6, closeLabel)
+        torchLabel   = value(7, torchLabel)
+    }
+}
+
 // MARK: - ScannerViewController
 
 class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
 
-    var formatsCsv   = "QR_CODE,DATA_MATRIX"
-    var startTorch   = false
-    var useFront     = false
-    var promptText   = ""
-    var showScanLine = false
+    var options = ScannerOptions()
 
     var onResult: ((String, String) -> Void)?
-    var onCancel: (() -> Void)?
+    var onCancel: ((String) -> Void)?
     var onError:  ((String) -> Void)?
 
     private let session = AVCaptureSession()
@@ -106,23 +113,24 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
     private var rotationCoordinator: AnyObject?  // AVCaptureDevice.RotationCoordinator, iOS 17+
     private var rotationObservation: NSKeyValueObservation?
 
-    // Brand palette
-    private let navyBg   = UIColor(red: 10/255,  green: 15/255,  blue: 30/255,  alpha: 1)  // #0A0F1E
-    private let accent   = UIColor(red: 59/255,  green: 104/255, blue: 178/255, alpha: 1)  // #3B68B2
-    private let glassReg = UIColor(white: 1, alpha: 0.10)
-    private let glassBdr = UIColor(white: 1, alpha: 0.18)
+    /// The frozen picture stays this long, so that the reading is seen.
+    private let holdAfterReading: TimeInterval = 0.42
 
-    private var reticleRect: CGRect = .zero
-    private let scanLine   = CALayer()
-    private let glowLine   = CALayer()
-    private var torchBtn: UIButton?
+    private let navy = UIColor(red: 11/255, green: 20/255, blue: 34/255, alpha: 1)  // #0B1422
+    private let topShade = CAGradientLayer()
+    private let bottomShade = CAGradientLayer()
+    private let finder = ScannerFinderView()
+    private let titleLabel = UILabel()
+    private let controls = UIStackView()
+    private var closeButton: ScannerButton!
+    private var torchButton: ScannerButton!
     private var torchOn = false
 
-    override var prefersStatusBarHidden: Bool { true }
+    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = navyBg
+        view.backgroundColor = navy
         setupSession()
         setupOverlay()
         setupControls()
@@ -130,6 +138,7 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        finder.startLine()
         if !session.isRunning {
             DispatchQueue.global(qos: .userInitiated).async { self.session.startRunning() }
         }
@@ -139,13 +148,21 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
         rotatePreviewWithInterface()
-        layoutOverlay()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        view.layoutIfNeeded() // the shade reaches below the title, however long it is
+        topShade.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: max(210, titleLabel.frame.maxY + 90))
+        bottomShade.frame = CGRect(x: 0, y: view.bounds.height - 190, width: view.bounds.width, height: 190)
+        CATransaction.commit()
+        if !delivered { finder.center = finderCenter }
     }
+
+    private var finderCenter: CGPoint { CGPoint(x: view.bounds.midX, y: view.bounds.height * 0.46) }
 
     // MARK: Session
 
     private func setupSession() {
-        let position: AVCaptureDevice.Position = useFront ? .front : .back
+        let position: AVCaptureDevice.Position = options.useFront ? .front : .back
         guard let cam = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
                 ?? AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: cam) else {
@@ -159,7 +176,7 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
         if session.canAddOutput(metadataOutput) {
             session.addOutput(metadataOutput)
             metadataOutput.setMetadataObjectsDelegate(self, queue: .main)
-            metadataOutput.metadataObjectTypes = mapFormats(formatsCsv, available: metadataOutput.availableMetadataObjectTypes)
+            metadataOutput.metadataObjectTypes = mapFormats(options.formatsCsv, available: metadataOutput.availableMetadataObjectTypes)
         } else {
             onError?("metadata_output_unavailable"); dismissSelf(); return
         }
@@ -170,8 +187,8 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
         view.layer.addSublayer(previewLayer)
         followRotation(of: cam)
 
-        torchOn = startTorch
-        if startTorch { setTorch(true) }
+        torchOn = options.startTorch && cam.hasTorch
+        if torchOn { setTorch(true) }
     }
 
     // MARK: Rotation (iPad: the preview is portrait unless told otherwise)
@@ -218,240 +235,102 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
 
     // MARK: Overlay
 
+    /// Darker top and bottom edges keep the title and the buttons readable over a bright picture.
     private func setupOverlay() {
-        guard showScanLine else { return }
-        glowLine.opacity = 0.45
-        glowLine.cornerRadius = 3
-        view.layer.addSublayer(glowLine)
+        topShade.colors = [navy.withAlphaComponent(0.72).cgColor, navy.withAlphaComponent(0).cgColor]
+        bottomShade.colors = topShade.colors?.reversed()
+        view.layer.addSublayer(topShade)
+        view.layer.addSublayer(bottomShade)
 
-        scanLine.backgroundColor = accent.cgColor
-        scanLine.cornerRadius = 2
-        scanLine.shadowColor  = accent.cgColor
-        scanLine.shadowOffset = .zero
-        scanLine.shadowRadius = 6
-        scanLine.shadowOpacity = 0.9
-        view.layer.addSublayer(scanLine)
+        finder.hasLine = options.showScanLine
+        view.addSubview(finder)
+        NotificationCenter.default.addObserver(self, selector: #selector(appIsBack), name: UIApplication.didBecomeActiveNotification, object: nil)
     }
 
-    private func layoutOverlay() {
-        let side = min(view.bounds.width, view.bounds.height) * 0.70
-        let cx = view.bounds.midX
-        let cy = view.bounds.height * 0.45
-        reticleRect = CGRect(x: cx - side/2, y: cy - side/2, width: side, height: side)
-
-        // Remove previous named overlay sublayers.
-        view.layer.sublayers?.filter { $0.name == "jx-overlay" }.forEach { $0.removeFromSuperlayer() }
-
-        // Navy-tinted dim mask with reticle hole.
-        let dim = CAShapeLayer()
-        dim.name = "jx-overlay"
-        let path = UIBezierPath(rect: view.bounds)
-        path.append(UIBezierPath(roundedRect: reticleRect, cornerRadius: 20).reversing())
-        dim.path = path.cgPath
-        dim.fillColor = UIColor(red: 10/255, green: 15/255, blue: 30/255, alpha: 0.78).cgColor
-        view.layer.insertSublayer(dim, above: previewLayer)
-
-        // Subtle inner glow ring (just inside reticle edge).
-        let glowRing = CAShapeLayer()
-        glowRing.name = "jx-overlay"
-        let inset: CGFloat = 1
-        glowRing.path = UIBezierPath(roundedRect: reticleRect.insetBy(dx: inset, dy: inset), cornerRadius: 19).cgPath
-        glowRing.fillColor = UIColor.clear.cgColor
-        glowRing.strokeColor = accent.withAlphaComponent(0.15).cgColor
-        glowRing.lineWidth = 2
-        glowRing.shadowColor = accent.cgColor
-        glowRing.shadowOffset = .zero
-        glowRing.shadowRadius = 8
-        glowRing.shadowOpacity = 0.4
-        view.layer.insertSublayer(glowRing, above: dim)
-
-        // Corner brackets with neon glow.
-        let cornersGlow = CAShapeLayer()
-        cornersGlow.name = "jx-overlay"
-        cornersGlow.path = cornersPath().cgPath
-        cornersGlow.strokeColor = accent.withAlphaComponent(0.6).cgColor
-        cornersGlow.fillColor = UIColor.clear.cgColor
-        cornersGlow.lineWidth = 8
-        cornersGlow.lineCap = .round
-        cornersGlow.shadowColor = accent.cgColor
-        cornersGlow.shadowOffset = .zero
-        cornersGlow.shadowRadius = 10
-        cornersGlow.shadowOpacity = 1.0
-        view.layer.insertSublayer(cornersGlow, above: glowRing)
-
-        let corners = CAShapeLayer()
-        corners.name = "jx-overlay"
-        corners.path = cornersPath().cgPath
-        corners.strokeColor = accent.cgColor
-        corners.fillColor = UIColor.clear.cgColor
-        corners.lineWidth = 3.5
-        corners.lineCap = .round
-        view.layer.insertSublayer(corners, above: cornersGlow)
-
-        if showScanLine {
-            glowLine.backgroundColor = accent.withAlphaComponent(0.3).cgColor
-            glowLine.frame = CGRect(x: reticleRect.minX + 4, y: reticleRect.minY + 8,
-                                    width: reticleRect.width - 8, height: 12)
-            scanLine.frame = CGRect(x: reticleRect.minX + 6, y: reticleRect.minY + 8,
-                                    width: reticleRect.width - 12, height: 4)
-            addScanAnimation()
-        }
-    }
-
-    private func cornersPath() -> UIBezierPath {
-        let r = reticleRect
-        let len: CGFloat = 28
-        let rad: CGFloat = 20
-        let p = UIBezierPath()
-        // Top-left
-        p.move(to: CGPoint(x: r.minX, y: r.minY + len))
-        p.addLine(to: CGPoint(x: r.minX, y: r.minY + rad))
-        p.addQuadCurve(to: CGPoint(x: r.minX + rad, y: r.minY), controlPoint: CGPoint(x: r.minX, y: r.minY))
-        p.addLine(to: CGPoint(x: r.minX + len, y: r.minY))
-        // Top-right
-        p.move(to: CGPoint(x: r.maxX - len, y: r.minY))
-        p.addLine(to: CGPoint(x: r.maxX - rad, y: r.minY))
-        p.addQuadCurve(to: CGPoint(x: r.maxX, y: r.minY + rad), controlPoint: CGPoint(x: r.maxX, y: r.minY))
-        p.addLine(to: CGPoint(x: r.maxX, y: r.minY + len))
-        // Bottom-right
-        p.move(to: CGPoint(x: r.maxX, y: r.maxY - len))
-        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - rad))
-        p.addQuadCurve(to: CGPoint(x: r.maxX - rad, y: r.maxY), controlPoint: CGPoint(x: r.maxX, y: r.maxY))
-        p.addLine(to: CGPoint(x: r.maxX - len, y: r.maxY))
-        // Bottom-left
-        p.move(to: CGPoint(x: r.minX + len, y: r.maxY))
-        p.addLine(to: CGPoint(x: r.minX + rad, y: r.maxY))
-        p.addQuadCurve(to: CGPoint(x: r.minX, y: r.maxY - rad), controlPoint: CGPoint(x: r.minX, y: r.maxY))
-        p.addLine(to: CGPoint(x: r.minX, y: r.maxY - len))
-        return p
-    }
-
-    private func addScanAnimation() {
-        let anim = CABasicAnimation(keyPath: "position.y")
-        anim.fromValue = reticleRect.minY + 8
-        anim.toValue   = reticleRect.maxY - 8
-        anim.duration  = 1.8
-        anim.autoreverses = true
-        anim.repeatCount = .infinity
-        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-
-        scanLine.removeAnimation(forKey: "sweep")
-        glowLine.removeAnimation(forKey: "sweep")
-        scanLine.add(anim, forKey: "sweep")
-        glowLine.add(anim, forKey: "sweep")
+    /// The system drops running animations and the torch while the app is away.
+    @objc private func appIsBack() {
+        guard !delivered else { return }
+        finder.startLine()
+        if torchOn { setTorch(true) }
     }
 
     // MARK: Controls
 
     private func setupControls() {
-        // Wordmark — top center
-        let wordmark = UILabel()
-        wordmark.text = "JUNCTION®"
-        wordmark.textColor = UIColor(white: 1, alpha: 0.55)
-        wordmark.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
-        if #available(iOS 14.0, *) {
-            // Letter spacing via attributed string
+        // The app has its own language: the side comes from the text, not from the phone.
+        let direction: UISemanticContentAttribute = ScannerText.isRightToLeft(options.title) ? .forceRightToLeft : .forceLeftToRight
+        view.semanticContentAttribute = direction
+
+        titleLabel.text = options.title
+        titleLabel.font = ScannerText.font(size: 30, max: 42, style: .title1)
+        titleLabel.textColor = .white
+        titleLabel.layer.addSoftShadow()
+        titleLabel.numberOfLines = 3
+        titleLabel.adjustsFontSizeToFitWidth = true
+        titleLabel.minimumScaleFactor = 0.6
+        titleLabel.textAlignment = direction == .forceRightToLeft ? .right : .left
+        titleLabel.accessibilityTraits = .header
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(titleLabel)
+
+        closeButton = ScannerButton(icon: .close, label: options.closeLabel)
+        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
+        view.addSubview(closeButton)
+
+        torchButton = ScannerButton(icon: .torch, label: options.torchLabel)
+        torchButton.addTarget(self, action: #selector(torchTapped), for: .touchUpInside)
+        torchButton.isSelected = torchOn
+        torchButton.isHidden = !(device?.hasTorch ?? false)
+        controls.addArrangedSubview(torchButton)
+        if !options.nfcLabel.isEmpty {
+            let nfc = ScannerButton(icon: .nfc, label: options.nfcLabel, showsLabel: true)
+            nfc.addTarget(self, action: #selector(nfcTapped), for: .touchUpInside)
+            controls.addArrangedSubview(nfc)
         }
-        let wordmarkAttr = NSAttributedString(string: "JUNCTION®", attributes: [
-            .font: UIFont.systemFont(ofSize: 11, weight: .semibold),
-            .foregroundColor: UIColor(white: 1, alpha: 0.50),
-            .kern: 3.5,
-        ])
-        wordmark.attributedText = wordmarkAttr
-        wordmark.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(wordmark)
-
-        // Close button — glassy pill
-        let close = makeGlassButton(symbol: "xmark", size: 17)
-        close.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        view.addSubview(close)
-
-        // Torch button — glassy pill
-        let torch = makeGlassButton(symbol: torchOn ? "bolt.fill" : "bolt", size: 17)
-        torch.tintColor = torchOn ? accent : .white
-        torch.addTarget(self, action: #selector(torchTapped), for: .touchUpInside)
-        torchBtn = torch
-        view.addSubview(torch)
-
-        // Hint text — glassmorphism pill
-        let hintPill = UIVisualEffectView(effect: UIBlurEffect(style: .dark))
-        hintPill.layer.cornerRadius = 16
-        hintPill.clipsToBounds = true
-        hintPill.layer.borderWidth = 0.5
-        hintPill.layer.borderColor = UIColor(white: 1, alpha: 0.15).cgColor
-        hintPill.translatesAutoresizingMaskIntoConstraints = false
-
-        let hintLabel = UILabel()
-        hintLabel.text = promptText.isEmpty ? "Inquadra il codice QR" : promptText
-        hintLabel.textColor = UIColor(white: 1, alpha: 0.75)
-        hintLabel.font = UIFont.systemFont(ofSize: 14, weight: .medium)
-        hintLabel.textAlignment = .center
-        hintLabel.numberOfLines = 0
-        hintLabel.translatesAutoresizingMaskIntoConstraints = false
-        hintPill.contentView.addSubview(hintLabel)
-
-        view.addSubview(hintPill)
+        controls.spacing = 12
+        controls.alignment = .center
+        controls.semanticContentAttribute = direction
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(controls)
 
         let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            // Wordmark
-            wordmark.topAnchor.constraint(equalTo: g.topAnchor, constant: 20),
-            wordmark.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            titleLabel.topAnchor.constraint(equalTo: g.topAnchor, constant: 14),
+            titleLabel.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 20),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -16),
+            titleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
 
-            // Close — top leading
-            close.topAnchor.constraint(equalTo: g.topAnchor, constant: 8),
-            close.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 16),
-            close.widthAnchor.constraint(equalToConstant: 44),
-            close.heightAnchor.constraint(equalToConstant: 44),
+            closeButton.topAnchor.constraint(equalTo: g.topAnchor, constant: 6),
+            closeButton.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -14),
 
-            // Torch — top trailing
-            torch.topAnchor.constraint(equalTo: g.topAnchor, constant: 8),
-            torch.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -16),
-            torch.widthAnchor.constraint(equalToConstant: 44),
-            torch.heightAnchor.constraint(equalToConstant: 44),
-
-            // Hint pill — bottom
-            hintPill.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 40),
-            hintPill.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -40),
-            hintPill.bottomAnchor.constraint(equalTo: g.bottomAnchor, constant: -60),
-
-            // Hint label inside pill
-            hintLabel.topAnchor.constraint(equalTo: hintPill.contentView.topAnchor, constant: 10),
-            hintLabel.bottomAnchor.constraint(equalTo: hintPill.contentView.bottomAnchor, constant: -10),
-            hintLabel.leadingAnchor.constraint(equalTo: hintPill.contentView.leadingAnchor, constant: 16),
-            hintLabel.trailingAnchor.constraint(equalTo: hintPill.contentView.trailingAnchor, constant: -16),
+            controls.centerXAnchor.constraint(equalTo: g.centerXAnchor),
+            controls.leadingAnchor.constraint(greaterThanOrEqualTo: g.leadingAnchor, constant: 16),
+            controls.bottomAnchor.constraint(equalTo: g.bottomAnchor, constant: -22),
         ])
     }
 
-    private func makeGlassButton(symbol: String, size: CGFloat) -> UIButton {
-        let btn = UIButton(type: .system)
-        if let img = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: .medium)) {
-            btn.setImage(img, for: .normal)
-        }
-        btn.tintColor = .white
-        btn.backgroundColor = glassReg
-        btn.layer.cornerRadius = 22
-        btn.layer.borderWidth = 0.5
-        btn.layer.borderColor = glassBdr.cgColor
-        btn.translatesAutoresizingMaskIntoConstraints = false
-        return btn
+    @objc private func closeTapped() { leave(action: "") }
+
+    /// The caller starts the NFC reading once this screen is gone.
+    @objc private func nfcTapped() { leave(action: "nfc") }
+
+    private func leave(action: String) {
+        guard !delivered else { return }
+        delivered = true
+        stopSession()
+        dismiss(animated: true) { [weak self] in self?.onCancel?(action) }
     }
 
-    @objc private func closeTapped() {
-        stopSession()
-        dismiss(animated: true) { [weak self] in self?.onCancel?() }
+    override func accessibilityPerformEscape() -> Bool {
+        closeTapped()
+        return true
     }
 
     @objc private func torchTapped() {
         guard let d = device, d.hasTorch else { return }
-        torchOn = !torchOn
+        torchOn.toggle()
         setTorch(torchOn)
-        // Update icon
-        let symbolName = torchOn ? "bolt.fill" : "bolt"
-        if let img = UIImage(systemName: symbolName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)) {
-            torchBtn?.setImage(img, for: .normal)
-        }
-        torchBtn?.tintColor = torchOn ? accent : .white
+        torchButton.isSelected = torchOn
     }
 
     private func setTorch(_ on: Bool) {
@@ -470,10 +349,23 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
               let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let value = obj.stringValue, !value.isEmpty else { return }
         delivered = true
-        AudioServicesPlaySystemSound(1057)
+        previewLayer.connection?.isEnabled = false // keeps the last picture on screen
         stopSession()
         let format = formatName(obj.type)
-        dismiss(animated: true) { [weak self] in self?.onResult?(value, format) }
+        showReading(at: previewLayer.transformedMetadataObject(for: obj)?.bounds)
+        DispatchQueue.main.asyncAfter(deadline: .now() + holdAfterReading) { [weak self] in
+            self?.dismiss(animated: true) { self?.onResult?(value, format) }
+        }
+    }
+
+    /// Read: one tap of the phone, the corners close on the code, everything else leaves.
+    private func showReading(at code: CGRect?) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        finder.close(on: code ?? finder.frame.insetBy(dx: 52, dy: 52))
+        view.isUserInteractionEnabled = false
+        UIView.animate(withDuration: 0.15) {
+            [self.titleLabel, self.closeButton, self.controls].forEach { $0?.alpha = 0 }
+        }
     }
 
     private func formatName(_ type: AVMetadataObject.ObjectType) -> String {
@@ -503,5 +395,201 @@ class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDel
 
     private func dismissSelf() {
         DispatchQueue.main.async { self.dismiss(animated: true, completion: nil) }
+    }
+}
+
+// MARK: - Finder
+
+/// Four white corners and a moving line: same drawing as ScanFinder.vue on the app's Home.
+class ScannerFinderView: UIView {
+
+    static let side: CGFloat = 250
+    var hasLine = true
+    private let line = CALayer()
+
+    init() {
+        super.init(frame: CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        isUserInteractionEnabled = false
+
+        let corners = CAShapeLayer()
+        corners.path = Self.cornersPath(in: bounds).cgPath
+        corners.strokeColor = UIColor.white.cgColor
+        corners.fillColor = UIColor.clear.cgColor
+        corners.lineWidth = 4
+        layer.addSublayer(corners)
+
+        line.backgroundColor = UIColor.white.cgColor
+        line.cornerRadius = 1.5
+        line.frame = CGRect(x: 10, y: Self.side * 0.12, width: Self.side - 20, height: 3)
+        layer.addSublayer(line)
+        layer.addSoftShadow()
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    /// With "reduce motion" the line stays still.
+    func startLine() {
+        line.isHidden = !hasLine
+        line.removeAnimation(forKey: "sweep")
+        guard hasLine, !UIAccessibility.isReduceMotionEnabled else { return }
+        let sweep = CABasicAnimation(keyPath: "position.y")
+        sweep.fromValue = Self.side * 0.12
+        sweep.toValue = Self.side * 0.87
+        sweep.duration = 1.5
+        sweep.autoreverses = true
+        sweep.repeatCount = .infinity
+        sweep.timingFunction = CAMediaTimingFunction(controlPoints: 0.45, 0, 0.55, 1)
+        line.add(sweep, forKey: "sweep")
+    }
+
+    func close(on code: CGRect) {
+        line.isHidden = true
+        let scale = min(max((max(code.width, code.height) + 32) / Self.side, 0.35), 1.4)
+        let move = {
+            self.center = CGPoint(x: code.midX, y: code.midY)
+            self.transform = CGAffineTransform(scaleX: scale, y: scale)
+        }
+        if UIAccessibility.isReduceMotionEnabled { move(); return }
+        UIView.animate(withDuration: 0.32, delay: 0, usingSpringWithDamping: 0.7, initialSpringVelocity: 0, animations: move)
+    }
+
+    private static func cornersPath(in rect: CGRect) -> UIBezierPath {
+        let length: CGFloat = 44, radius: CGFloat = 18
+        let r = rect.insetBy(dx: 2, dy: 2)
+        let path = UIBezierPath()
+        for (x, y, dx, dy) in [(r.minX, r.minY, 1, 1), (r.maxX, r.minY, -1, 1), (r.maxX, r.maxY, -1, -1), (r.minX, r.maxY, 1, -1)] as [(CGFloat, CGFloat, CGFloat, CGFloat)] {
+            path.move(to: CGPoint(x: x, y: y + dy * length))
+            path.addLine(to: CGPoint(x: x, y: y + dy * radius))
+            path.addQuadCurve(to: CGPoint(x: x + dx * radius, y: y), controlPoint: CGPoint(x: x, y: y))
+            path.addLine(to: CGPoint(x: x + dx * length, y: y))
+        }
+        return path
+    }
+}
+
+// MARK: - Buttons
+
+/// Dark glass, 48 pt high. Selected (torch on): white with a dark icon.
+class ScannerButton: UIControl {
+
+    enum Icon { case close, torch, nfc }
+
+    private let glass = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
+    private let icon: UIImageView
+    private let text = UILabel()
+
+    init(icon kind: Icon, label: String, showsLabel: Bool = false) {
+        icon = UIImageView(image: Self.draw(kind))
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        isAccessibilityElement = true
+        accessibilityLabel = label
+        accessibilityTraits = .button
+        layer.cornerRadius = 24
+        layer.borderWidth = 1
+        layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
+        clipsToBounds = true
+
+        text.text = showsLabel ? label : nil
+        text.isHidden = !showsLabel
+        text.font = ScannerText.font(size: 16, max: 24, style: .body)
+        let row = UIStackView(arrangedSubviews: [icon, text])
+        row.spacing = 8
+        row.alignment = .center
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        for part in [glass, row] as [UIView] {
+            part.isUserInteractionEnabled = false
+            part.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(part)
+        }
+        let side: CGFloat = showsLabel ? 18 : 12
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 48),
+            glass.topAnchor.constraint(equalTo: topAnchor), glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glass.leadingAnchor.constraint(equalTo: leadingAnchor), glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: side),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -side),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        paint()
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override var isSelected: Bool { didSet { paint() } }
+
+    override var isHighlighted: Bool {
+        didSet {
+            UIView.animate(withDuration: 0.1) { self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 1.06, y: 1.06) : .identity }
+        }
+    }
+
+    private func paint() {
+        let ink = isSelected ? UIColor(red: 11/255, green: 20/255, blue: 34/255, alpha: 1) : .white
+        backgroundColor = isSelected ? .white : .clear
+        glass.isHidden = isSelected
+        icon.tintColor = ink
+        text.textColor = ink
+        accessibilityTraits = isSelected ? [.button, .selected] : .button
+    }
+
+    /// Same drawings as components/ui/icons.js in the app, on a 24 pt grid.
+    private static func draw(_ kind: Icon) -> UIImage {
+        UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24)).image { _ in
+            let path = UIBezierPath()
+            func line(_ points: [(CGFloat, CGFloat)]) {
+                for (i, p) in points.enumerated() {
+                    i == 0 ? path.move(to: CGPoint(x: p.0, y: p.1)) : path.addLine(to: CGPoint(x: p.0, y: p.1))
+                }
+            }
+            switch kind {
+            case .close:
+                line([(6, 6), (18, 18)]); line([(18, 6), (6, 18)])
+            case .torch:
+                line([(13, 2), (4, 14), (11, 14), (10, 22), (19, 10), (12, 10)]); path.close()
+            case .nfc:
+                for (x, top, bottom, bulge) in [(6, 8.3, 15.7, 2.1), (9.5, 6.2, 17.8, 3.3), (13, 4.1, 19.9, 4.2), (16.5, 2, 22, 5.1)] as [(CGFloat, CGFloat, CGFloat, CGFloat)] {
+                    path.move(to: CGPoint(x: x, y: top))
+                    path.addQuadCurve(to: CGPoint(x: x, y: bottom), controlPoint: CGPoint(x: x + bulge, y: 12))
+                }
+            }
+            path.lineWidth = kind == .nfc ? 1.8 : 2
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.stroke()
+        }.withRenderingMode(.alwaysTemplate)
+    }
+}
+
+private extension CALayer {
+    /// Keeps white shapes visible over a white product.
+    func addSoftShadow() {
+        shadowColor = UIColor.black.cgColor
+        shadowOpacity = 0.75
+        shadowRadius = 4
+        shadowOffset = .zero
+    }
+}
+
+// MARK: - Text
+
+enum ScannerText {
+
+    /// Hanken Grotesk ExtraBold, shipped with the plugin. Letters it lacks come from the system font.
+    private static let fontName: String? = {
+        guard let url = Bundle.main.url(forResource: "hanken_grotesk_extrabold", withExtension: "ttf") else { return nil }
+        CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        let found = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor]
+        return found?.first.flatMap { CTFontDescriptorCopyAttribute($0, kCTFontNameAttribute) as? String }
+    }()
+
+    static func font(size: CGFloat, max: CGFloat, style: UIFont.TextStyle) -> UIFont {
+        let base = fontName.flatMap { UIFont(name: $0, size: size) } ?? .systemFont(ofSize: size, weight: .heavy)
+        return UIFontMetrics(forTextStyle: style).scaledFont(for: base, maximumPointSize: max)
+    }
+
+    static func isRightToLeft(_ text: String) -> Bool {
+        text.unicodeScalars.first { $0.properties.isAlphabetic }.map { (0x0590...0x08FF).contains($0.value) } ?? false
     }
 }

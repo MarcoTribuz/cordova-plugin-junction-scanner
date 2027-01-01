@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<plugin id="cordova-plugin-junction-scanner" version="1.0.6"
+<plugin id="cordova-plugin-junction-scanner" version="1.1.0"
         xmlns="http://apache.org/cordova/ns/plugins/1.0"
         xmlns:android="http://schemas.android.com/apk/res/android">
   <name>JunctionScanner</name>
-  <description>Custom branded QR/barcode scanner: AVFoundation on iOS 13+, CameraX + ML Kit on Android. Junction-branded overlay (navy dim, neon glow brackets, corner dots, gradient scan-line). Returns { text, format, cancelled }.</description>
+  <description>Custom branded QR/barcode scanner: AVFoundation on iOS 13+, CameraX + ML Kit on Android. White corners and scan line over the open camera, title on top, torch and optional NFC button at the bottom. Returns { text, format, cancelled, action }.</description>
   <license>MIT</license>
 
   <engines>
@@ -39,8 +39,12 @@
                  target-dir="src/com/marcotribuzio/junction/scanner"/>
     <source-file src="src/android/ScannerActivity.java"
                  target-dir="src/com/marcotribuzio/junction/scanner"/>
-    <source-file src="src/android/ScannerOverlayView.java"
+    <source-file src="src/android/ScannerFinderView.java"
                  target-dir="src/com/marcotribuzio/junction/scanner"/>
+    <source-file src="src/android/ScannerIcon.java"
+                 target-dir="src/com/marcotribuzio/junction/scanner"/>
+
+    <resource-file src="src/fonts/hanken_grotesk_extrabold.ttf" target="res/font/hanken_grotesk_extrabold.ttf"/>
 
     <!-- ML Kit barcode + CameraX (gradle refs, same mechanism as docscanner).
          CameraX >= 1.4 ships 16 KB page-aligned native libs (Google Play requirement for targetSdk 35+). -->
@@ -62,6 +66,8 @@
     </config-file>
 
     <source-file src="src/ios/JunctionScanner.swift"/>
+
+    <resource-file src="src/fonts/hanken_grotesk_extrabold.ttf"/>
 
     <!-- AVFoundation: barcode metadata capture. NSCameraUsageDescription lives in mobile-config.js -->
     <framework src="AVFoundation.framework"/>

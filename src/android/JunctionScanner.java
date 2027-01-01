@@ -16,7 +16,7 @@ import org.json.JSONObject;
  * Junction custom barcode scanner (Android bridge).
  *
  * Launches {@link ScannerActivity} (CameraX preview + ML Kit barcode analyzer +
- * branded overlay) and forwards its result to JS as { text, format, cancelled }.
+ * branded overlay) and forwards its result to JS as { text, format, cancelled, action }.
  * Mirrors the docscanner plugin pattern (setActivityResultCallback + onActivityResult).
  */
 public class JunctionScanner extends CordovaPlugin {
@@ -31,7 +31,10 @@ public class JunctionScanner extends CordovaPlugin {
     private boolean torchOn = false;
     private boolean frontCamera = false;
     private String  prompt = "";
-    private boolean showScanLine = false;
+    private boolean showScanLine = true;
+    private String  nfcLabel = "";
+    private String  closeLabel = "";
+    private String  torchLabel = "";
 
     @Override
     public boolean execute(String action, JSONArray args, CallbackContext callbackContext) throws JSONException {
@@ -46,7 +49,10 @@ public class JunctionScanner extends CordovaPlugin {
             this.torchOn      = args.optBoolean(1, false);
             this.frontCamera  = args.optBoolean(2, false);
             this.prompt       = args.optString(3, "");
-            this.showScanLine = args.optBoolean(4, false);
+            this.showScanLine = args.optBoolean(4, true);
+            this.nfcLabel     = args.optString(5, "");
+            this.closeLabel   = args.optString(6, "");
+            this.torchLabel   = args.optString(7, "");
             this.pendingCallback = callbackContext;
 
             if (!cordova.hasPermission(Manifest.permission.CAMERA)) {
@@ -77,8 +83,12 @@ public class JunctionScanner extends CordovaPlugin {
         intent.putExtra(ScannerActivity.EXTRA_FRONT, frontCamera);
         intent.putExtra(ScannerActivity.EXTRA_PROMPT, prompt);
         intent.putExtra(ScannerActivity.EXTRA_SCAN_LINE, showScanLine);
+        intent.putExtra(ScannerActivity.EXTRA_NFC_LABEL, nfcLabel);
+        intent.putExtra(ScannerActivity.EXTRA_CLOSE_LABEL, closeLabel);
+        intent.putExtra(ScannerActivity.EXTRA_TORCH_LABEL, torchLabel);
         cordova.setActivityResultCallback(this);
         activity.startActivityForResult(intent, REQ_SCAN);
+        activity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
     }
 
     @Override
@@ -86,25 +96,27 @@ public class JunctionScanner extends CordovaPlugin {
         if (requestCode != REQ_SCAN) return;
         // Cancel (back button / close) → preserve the { cancelled:true } contract via OK.
         if (resultCode != Activity.RESULT_OK || data == null) {
-            okResult("", "", true);
+            okResult("", "", true, "");
             return;
         }
+        String action = data.getStringExtra(ScannerActivity.RESULT_ACTION);
         String text   = data.getStringExtra(ScannerActivity.RESULT_TEXT);
         String format = data.getStringExtra(ScannerActivity.RESULT_FORMAT);
         if (text == null) {
-            okResult("", "", true);
+            okResult("", "", true, action == null ? "" : action);
             return;
         }
-        okResult(text, format == null ? "" : format, false);
+        okResult(text, format == null ? "" : format, false, "");
     }
 
-    private void okResult(String text, String format, boolean cancelled) {
+    private void okResult(String text, String format, boolean cancelled, String action) {
         if (pendingCallback == null) return;
         try {
             JSONObject out = new JSONObject();
             out.put("text", text);
             out.put("format", format);
             out.put("cancelled", cancelled);
+            out.put("action", action);
             pendingCallback.sendPluginResult(new PluginResult(PluginResult.Status.OK, out));
         } catch (JSONException e) {
             pendingCallback.error("result_serialization_failed");
